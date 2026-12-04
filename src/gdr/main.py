@@ -1,0 +1,216 @@
+from __future__ import annotations
+import json
+import shlex
+import subprocess
+from pathlib import Path
+from typing import Annotated
+from .cli import auto_cli
+from .paths import find_project_root, latest_run_dir, list_runs, load_manifest
+from .repro import collect_environment, git_metadata
+
+_STARTER_EXAMPLE = '''from __future__ import annotations
+import logging
+from dataclasses import dataclass
+from gdr import RunSession, run_cli, seed_everything
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ExampleConfig:
+    seed: int = 42
+    message: str = "hello from gdr"
+    steps: int = 3
+
+
+def main(run: RunSession, cfg: ExampleConfig) -> None:
+    seed_everything(cfg.seed)
+    log.info("Running in %s", run.out_dir)
+    with run.step("work"):
+        for i in range(1, cfg.steps + 1):
+            log.info("step %d/%d: %s", i, cfg.steps, cfg.message)
+        out_file = run.path("result.txt")
+        out_file.write_text(cfg.message + "\\n", encoding="utf-8")
+        run.register_artifact("result", out_file)
+        run.record_metrics("summary", {"steps": cfg.steps})
+
+
+if __name__ == "__main__":
+    run_cli(main)
+'''
+
+_STARTER_TOML = '''seed = 42
+message = "hello from config"
+steps = 5
+'''
+
+
+def _resolve_run_dir(target: str | None) -> Path:
+    if target is None:
+        run_dir = latest_run_dir()
+        if run_dir is None:
+            raise FileNotFoundError(f'No runs found under {find_project_root() / "outputs"}.')
+        return run_dir
+
+    candidate = Path(target)
+    if candidate.is_dir() and (candidate / 'manifest.json').is_file():
+        return candidate.resolve()
+
+    run_dir = latest_run_dir(target)
+    if run_dir is not None:
+        return run_dir
+
+    for p in list_runs():
+        if target in p.name:
+            return p
+
+    raise FileNotFoundError(f'Could not resolve run directory or run name: {target!r}')
+
+
+def init(
+    path: Annotated[Path, 'Target directory for the workspace'] = Path('.'),
+    /,
+    name: Annotated[str | None, 'Python package name under src/'] = None,
+    force: Annotated[bool, 'Overwrite starter example files if they already exist'] = False,
+) -> None:
+    """Initialize a standard gdr workspace skeleton."""
+    root = path.resolve()
+    pkg_name = (name or root.name).replace('-', '_').lower()
+
+    for rel in ('configs', 'data', 'scripts', f'src/{pkg_name}', 'tests', 'outputs'):
+        (root / rel).mkdir(parents=True, exist_ok=True)
+
+    marker = root / '.gdr'
+    if not marker.exists() or force:
+        marker.write_text(f'project = "{pkg_name}"\n', encoding='utf-8')
+
+    pkg_init = root / 'src' / pkg_name / '__init__.py'
+    if not pkg_init.exists():
+        pkg_init.write_text('from __future__ import annotations\n', encoding='utf-8')
+
+    example_py = root / 'scripts' / 'example.py'
+    if not example_py.exists() or force:
+        example_py.write_text(_STARTER_EXAMPLE, encoding='utf-8')
+
+    example_toml = root / 'configs' / 'example.toml'
+    if not example_toml.exists() or force:
+        example_toml.write_text(_STARTER_TOML, encoding='utf-8')
+
+    gitignore = root / '.gitignore'
+    existing_lines = gitignore.read_text(encoding='utf-8').splitlines() if gitignore.exists() else []
+    needed = ['outputs/', '.venv/', '__pycache__/', '*.pyc']
+    to_add = [line for line in needed if line not in existing_lines]
+    if to_add:
+        with gitignore.open('a', encoding='utf-8') as fh:
+            if existing_lines and existing_lines[-1].strip():
+                fh.write('\n')
+            fh.write('\n'.join(to_add) + '\n')
+
+    print(f'Initialized gdr workspace in {root}')
+    print('Try: python scripts/example.py --from-config-cli configs/example.toml')
+
+
+def runs(
+    name: Annotated[str | None, 'Filter by run/script name'] = None,
+    limit: Annotated[int, 'Maximum number of runs to display'] = 20,
+    status: Annotated[str | None, 'Filter by status (running, success, error)'] = None,
+) -> None:
+    """List recent workspace runs."""
+    found = list_runs(name=name)
+    if not found:
+        print(f'No runs found in {find_project_root() / "outputs"}')
+        return
+
+    shown = 0
+    print(f"{'NAME':<18} {'RUN_ID':<24} {'STATUS':<10} {'DUR(s)':<9} {'GIT':<10}")
+    print('-' * 75)
+    for r_dir in found:
+        try:
+            m = load_manifest(r_dir)
+        except Exception:
+            continue
+        r_status = str(m.get('status', '?'))
+        if status and r_status != status:
+            continue
+        r_name = str(m.get('name', r_dir.parent.name))[:17]
+        r_id = str(m.get('run_id', r_dir.name))[:23]
+        dur = m.get('duration_s')
+        dur_str = f'{dur:.2f}' if isinstance(dur, (int, float)) else '-'
+        sha = m.get('git_commit') or '-'
+        dirty = '*' if m.get('git_dirty') else ''
+        print(f'{r_name:<18} {r_id:<24} {r_status:<10} {dur_str:<9} {sha + dirty:<10}')
+        shown += 1
+        if shown >= limit:
+            break
+
+
+def inspect(target: Annotated[str | None, 'Run name, run directory, or run ID'] = None, /) -> None:
+    """Print manifest.json for a run (defaults to latest)."""
+    run_dir = _resolve_run_dir(target)
+    manifest = load_manifest(run_dir)
+    print(json.dumps(manifest, indent=2, ensure_ascii=False))
+
+
+def logs(
+    target: Annotated[str | None, 'Run name, run directory, or run ID'] = None,
+    /,
+    tail: Annotated[int | None, 'Only show the last N lines'] = None,
+) -> None:
+    """Print the log file for a run (defaults to latest)."""
+    run_dir = _resolve_run_dir(target)
+    manifest = load_manifest(run_dir)
+    name = manifest.get('name', run_dir.parent.name)
+    log_file = run_dir / f'{name}.log'
+    if not log_file.is_file():
+        candidates = sorted(run_dir.glob('*.log'))
+        if not candidates:
+            raise FileNotFoundError(f'No .log file found in {run_dir}')
+        log_file = candidates[0]
+    lines = log_file.read_text(encoding='utf-8').splitlines()
+    if tail is not None and tail > 0:
+        lines = lines[-tail:]
+    print('\n'.join(lines))
+
+
+def replay(
+    target: Annotated[str | None, 'Run name, run directory, or run ID'] = None,
+    /,
+    execute: Annotated[bool, 'Actually run the recorded command (default prints only)'] = False,
+) -> None:
+    """Inspect or re-execute the exact command recorded in a run's manifest."""
+    run_dir = _resolve_run_dir(target)
+    manifest = load_manifest(run_dir)
+    cmd = manifest.get('command_str')
+    if not cmd:
+        raise ValueError(f'Manifest in {run_dir} has no recorded command_str.')
+
+    cur_sha, cur_dirty = git_metadata()
+    rec_sha, rec_dirty = manifest.get('git_commit'), manifest.get('git_dirty')
+    if cur_sha != rec_sha or cur_dirty != rec_dirty:
+        print(f'Warning: git state differs (recorded={rec_sha} dirty={rec_dirty}, current={cur_sha} dirty={cur_dirty})')
+
+    print(f'Command: {cmd}')
+    if execute:
+        subprocess.run(shlex.split(cmd), check=True)
+
+
+def doctor() -> None:
+    """Show detected workspace root, git status, and environment snapshot."""
+    root = find_project_root()
+    sha, dirty = git_metadata()
+    info = {
+        'project_root': str(root),
+        'outputs_dir': str(root / 'outputs'),
+        'git_commit': sha,
+        'git_dirty': dirty,
+        'environment': collect_environment(probe_gpu=True),
+    }
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+
+
+def main() -> None:
+    auto_cli([init, runs, inspect, logs, replay, doctor], prog='gdr')
+
+
+if __name__ == '__main__':
+    main()

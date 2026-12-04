@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gdr"
+version = "0.1.0"
+description = "Lightweight workspace, CLI, config, pathing, and run provenance toolkit."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+yaml = ["pyyaml>=6.0"]
+
+[project.scripts]
+gdr = "gdr.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
