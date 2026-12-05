@@ -56,40 +56,47 @@ def git_metadata() -> tuple[str | None, bool | None]:
         return (None, None)
 
 
-def seed_everything(seed: int, *, deterministic_torch: bool = False) -> dict[str, Any]:
+def seed_everything(
+    seed: int,
+    *,
+    deterministic_torch: bool = False,
+    include_unloaded: bool = False,
+) -> dict[str, Any]:
+    """Seed Python RNGs, plus NumPy/PyTorch when already imported (or if include_unloaded=True)."""
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise TypeError(f'seed must be an int, got {type(seed).__name__}')
     os.environ['PYTHONHASHSEED'] = str(seed)
     random.seed(seed)
     seeded: list[str] = ['python']
 
-    try:
-        import numpy as np
-        np.random.seed(seed)
-        seeded.append('numpy')
-    except ImportError:
-        pass
+    if include_unloaded or 'numpy' in sys.modules:
+        try:
+            import numpy as np
+            np.random.seed(seed)
+            seeded.append('numpy')
+        except ImportError:
+            pass
 
-    try:
-        import torch
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
-            seeded.append('torch.cuda')
-        seeded.append('torch')
-        if deterministic_torch:
-            torch.backends.cudnn.deterministic = True
-            torch.backends.cudnn.benchmark = False
-            torch.use_deterministic_algorithms(True, warn_only=True)
-    except ImportError:
-        pass
+    if include_unloaded or 'torch' in sys.modules:
+        try:
+            import torch
+            torch.manual_seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+                seeded.append('torch.cuda')
+            seeded.append('torch')
+            if deterministic_torch:
+                torch.backends.cudnn.deterministic = True
+                torch.backends.cudnn.benchmark = False
+                torch.use_deterministic_algorithms(True, warn_only=True)
+        except ImportError:
+            pass
 
     return {
         'seed': seed,
         'deterministic_torch': deterministic_torch,
         'targets': seeded,
     }
-
 
 def collect_environment(
     *,

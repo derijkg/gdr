@@ -4,6 +4,7 @@ import contextvars
 import json
 import logging
 import os
+import platform
 import shlex
 import sys
 import tempfile
@@ -54,6 +55,8 @@ class RunManifest:
     name: str
     started_at: str
     out_dir: str
+    pid: int | None = None
+    hostname: str | None = None
     command_str: str | None = None
     resolved_kwargs: dict[str, Any] = field(default_factory=dict)
     git_commit: str | None = None
@@ -133,6 +136,8 @@ class RunSession:
             name=name,
             started_at=started_at or now_utc.isoformat(),
             out_dir=str(self.out_dir),
+            pid=os.getpid(),
+            hostname=platform.node() or None,
             command_str=command_str or shlex.join([sys.executable, *sys.argv]),
             resolved_kwargs=dict(params or {}),
             git_commit=git_commit,

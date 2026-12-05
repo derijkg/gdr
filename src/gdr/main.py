@@ -1,9 +1,13 @@
 from __future__ import annotations
+import ctypes
 import json
+import os
+import platform
 import shlex
 import subprocess
+import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 from .cli import auto_cli
 from .paths import find_project_root, latest_run_dir, list_runs, load_manifest
 from .repro import collect_environment, git_metadata
@@ -43,6 +47,48 @@ _STARTER_TOML = '''seed = 42
 message = "hello from config"
 steps = 5
 '''
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == 'win32':
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _display_status(manifest: dict[str, Any]) -> str:
+    status = str(manifest.get('status', '?'))
+    if status != 'running':
+        return status
+    pid = manifest.get('pid')
+    host = manifest.get('hostname')
+    cur_host = platform.node() or None
+    if isinstance(pid, int) and not isinstance(pid, bool) and (host is None or host == cur_host):
+        if not _is_pid_alive(pid):
+            return 'stale'
+    return status
 
 
 def _resolve_run_dir(target: str | None) -> Path:
@@ -113,7 +159,7 @@ def init(
 def runs(
     name: Annotated[str | None, 'Filter by run/script name'] = None,
     limit: Annotated[int, 'Maximum number of runs to display'] = 20,
-    status: Annotated[str | None, 'Filter by status (running, success, error)'] = None,
+    status: Annotated[str | None, 'Filter by status (running, success, error, stale)'] = None,
 ) -> None:
     """List recent workspace runs."""
     found = list_runs(name=name)
@@ -129,7 +175,7 @@ def runs(
             m = load_manifest(r_dir)
         except Exception:
             continue
-        r_status = str(m.get('status', '?'))
+        r_status = _display_status(m)
         if status and r_status != status:
             continue
         r_name = str(m.get('name', r_dir.parent.name))[:17]
