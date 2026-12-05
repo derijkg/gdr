@@ -668,6 +668,22 @@ def _build_exec_argv(prog: str | None, raw_args: list[str]) -> list[str]:
         return [found or prog, *raw_args]
     return [sys.executable, argv0 or 'cli', *raw_args]
 
+def _split_call_args(
+    fn: Callable[..., Any],
+    kwargs: dict[str, Any],
+    *,
+    skip_first: bool = False,
+) -> tuple[list[Any], dict[str, Any]]:
+    sig = inspect.signature(fn)
+    pos_args: list[Any] = []
+    rem_kwargs = dict(kwargs)
+    params = list(sig.parameters.values())
+    if skip_first and params:
+        params = params[1:]
+    for param in params:
+        if param.kind == inspect.Parameter.POSITIONAL_ONLY and param.name in rem_kwargs:
+            pos_args.append(rem_kwargs.pop(param.name))
+    return (pos_args, rem_kwargs)
 
 def auto_cli(
     targets: Callable[..., Any] | Sequence[Callable[..., Any]] | type | Any,
@@ -911,10 +927,14 @@ def auto_cli(
             init_call_kwargs = dict(init_kwargs)
             for p_name, p_type in init_injected.items():
                 init_call_kwargs[p_name] = injected_map[p_type]()
-            instance = owner_cls(**init_call_kwargs)
-            result = getattr(instance, target_name)(**call_kwargs)
+            init_pos, init_kw = _split_call_args(owner_cls.__init__, init_call_kwargs, skip_first=True)
+            instance = owner_cls(*init_pos, **init_kw)
+            bound_method = getattr(instance, target_name)
+            m_pos, m_kw = _split_call_args(bound_method, call_kwargs)
+            result = bound_method(*m_pos, **m_kw)
         else:
-            result = target_func(**call_kwargs)
+            f_pos, f_kw = _split_call_args(target_func, call_kwargs)
+            result = target_func(*f_pos, **f_kw)
 
         ctx.duration_s = round(time.perf_counter() - t0, 4)
         ctx.status = 'success'
