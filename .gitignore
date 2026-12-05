@@ -15,6 +15,7 @@ dist/
 .venv/
 venv/
 env/
+.vscode/
 
 # Local demo/test run outputs
 outputs/

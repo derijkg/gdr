@@ -11,6 +11,7 @@ from typing import Annotated, Any
 from .cli import auto_cli
 from .paths import find_project_root, latest_run_dir, list_runs, load_manifest
 from .repro import collect_environment, git_metadata
+from .tools.export import export
 
 _STARTER_EXAMPLE = '''from __future__ import annotations
 import logging
@@ -255,7 +256,7 @@ def doctor() -> None:
 
 
 def main() -> None:
-    auto_cli([init, runs, inspect, logs, replay, doctor], prog='gdr')
+    auto_cli([init, runs, inspect, logs, replay, doctor, export], prog='gdr')
 
 
 if __name__ == '__main__':
