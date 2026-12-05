@@ -111,7 +111,9 @@ class JsonStructureAdapter:
             if self.collapse_maps_above is not None and len(val) > self.collapse_maps_above:
                 sample_vals = list(val.values())[:self.max_list_items]
                 val_shapes = sorted({self._mask(v, collapse=collapse, keep_prefix=keep_prefix) for v in sample_vals})
-                return f"MAP(n{_len_bucket(len(val)) if collapse else f'={len(val)}'}){{{', '.join(val_shapes)}}}"
+                len_tag = _len_bucket(len(val)) if collapse else f'={len(val)}'
+                shapes_str = ', '.join(val_shapes)
+                return f'MAP(n{len_tag}){{{shapes_str}}}'            
             sorted_items = sorted(val.items(), key=lambda kv: str(kv[0]))
             shown = sorted_items[:self.max_dict_keys]
             fields = ', '.join(

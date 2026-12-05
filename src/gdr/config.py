@@ -3,7 +3,10 @@ from __future__ import annotations
 import dataclasses
 import enum
 import json
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 import types
 import typing
 from pathlib import Path
