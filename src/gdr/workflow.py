@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import contextlib
 import contextvars
 import json
@@ -14,10 +15,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
+
 from .cli import CliHook, RunContext, auto_cli, json_default
 from .logger import DEFAULT_QUIET_LOGGERS, RunLogScope
 from .paths import outputs_dir
-from .repro import collect_environment, git_metadata as _git_metadata
+from .repro import collect_environment, git_metadata as _git_metadata, seed_everything
 
 
 class NoActiveRunError(RuntimeError):
@@ -49,6 +51,19 @@ def _update_latest_symlink(parent_dir: Path, run_dir: Path) -> None:
         tmp_link.unlink(missing_ok=True)
 
 
+def _default_exec_argv() -> list[str]:
+    if not sys.argv:
+        return [sys.executable]
+    argv0 = sys.argv[0]
+    p = Path(argv0)
+    if p.exists():
+        resolved = str(p.resolve())
+        if p.suffix.lower() == '.py':
+            return [sys.executable, resolved, *sys.argv[1:]]
+        return [resolved, *sys.argv[1:]]
+    return [sys.executable, *sys.argv]
+
+
 @dataclass
 class RunManifest:
     run_id: str
@@ -58,6 +73,7 @@ class RunManifest:
     pid: int | None = None
     hostname: str | None = None
     command_str: str | None = None
+    argv: list[str] | None = None
     resolved_kwargs: dict[str, Any] = field(default_factory=dict)
     git_commit: str | None = None
     git_dirty: bool | None = None
@@ -80,9 +96,7 @@ def active_session() -> RunSession | None:
 def current_run() -> RunSession:
     session = _ACTIVE_SESSION.get()
     if session is None:
-        raise NoActiveRunError(
-            'No active RunSession. Run via gdr.run_cli(...) or enter `with RunSession(...):`.'
-        )
+        raise NoActiveRunError('No active RunSession. Run via gdr.run_cli(...) or enter `with RunSession(...):`.')
     return session
 
 
@@ -91,7 +105,6 @@ def run_path(*parts: str | Path) -> Path:
 
 
 class RunSession:
-
     def __init__(
         self,
         name: str,
@@ -102,6 +115,7 @@ class RunSession:
         root: Path | None = None,
         timestamped: bool = True,
         command_str: str | None = None,
+        argv: Sequence[str] | None = None,
         started_at: str | None = None,
         git_commit: str | None = None,
         git_dirty: bool | None = None,
@@ -118,6 +132,7 @@ class RunSession:
         self.console = console
         self.capture_root_logging = capture_root_logging
         self.quiet_loggers = tuple(quiet_loggers)
+
         now_utc = datetime.now(timezone.utc)
         self.run_id = f"{now_utc.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         if out_dir is not None:
@@ -128,9 +143,12 @@ class RunSession:
             self._parent_dir = parent
             self.out_dir = parent / self.run_id if timestamped else parent
         self.out_dir.mkdir(parents=True, exist_ok=True)
+
         if git_commit is None and git_dirty is None and not skip_git:
-            (git_commit, git_dirty) = _git_metadata()
+            git_commit, git_dirty = _git_metadata(cwd=root)
         env_snapshot = {} if skip_env else collect_environment()
+        resolved_argv = list(argv) if argv is not None else _default_exec_argv()
+
         self.manifest = RunManifest(
             run_id=self.run_id,
             name=name,
@@ -138,7 +156,8 @@ class RunSession:
             out_dir=str(self.out_dir),
             pid=os.getpid(),
             hostname=platform.node() or None,
-            command_str=command_str or shlex.join([sys.executable, *sys.argv]),
+            command_str=command_str or shlex.join(resolved_argv),
+            argv=resolved_argv,
             resolved_kwargs=dict(params or {}),
             git_commit=git_commit,
             git_dirty=git_dirty,
@@ -154,6 +173,28 @@ class RunSession:
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
+    def seed(
+        self,
+        seed: int,
+        *,
+        deterministic_torch: bool = False,
+        include_unloaded: bool = False,
+    ) -> dict[str, Any]:
+        info = seed_everything(
+            seed,
+            deterministic_torch=deterministic_torch,
+            include_unloaded=include_unloaded,
+        )
+        if self.logger:
+            self.logger.info(
+                'Seeded=%d (deterministic_torch=%s, targets=%s)',
+                seed,
+                deterministic_torch,
+                info['targets'],
+            )
+        self.record_metrics('repro', info)
+        return info
+
     def register_artifact(self, label: str, path: Path | str, *, flush: bool = True) -> Path:
         resolved = Path(path).resolve()
         self.manifest.artifacts[label] = str(resolved)
@@ -161,7 +202,14 @@ class RunSession:
             self.write_manifest()
         return resolved
 
-    def record_metrics(self, section: str, values: dict[str, Any], *, merge: bool = True, flush: bool = True) -> None:
+    def record_metrics(
+        self,
+        section: str,
+        values: dict[str, Any],
+        *,
+        merge: bool = True,
+        flush: bool = True,
+    ) -> None:
         if merge and isinstance(self.manifest.metrics.get(section), dict):
             self.manifest.metrics[section] = {**self.manifest.metrics[section], **values}
         else:
@@ -216,14 +264,14 @@ class RunSession:
             self.logger.setLevel(self.level)
         else:
             from .logger import get_logger
-            (self.logger, _) = get_logger(
+
+            self.logger, _ = get_logger(
                 f'gdr.run.{self.name}.{self.run_id}',
                 log_dir=self.out_dir,
                 filename=self.name,
                 level=self.level,
                 console=self.console,
             )
-
         self._token = _ACTIVE_SESSION.set(self)
         self.logger.info('=== RUN START: %s (id=%s) ===', self.name, self.run_id)
         if self.manifest.command_str:
@@ -264,7 +312,6 @@ class RunSession:
 
 
 class SessionHook:
-
     def __init__(
         self,
         *,
@@ -294,6 +341,7 @@ class SessionHook:
             root=self.root,
             timestamped=self.timestamped,
             command_str=ctx.command_str,
+            argv=ctx.exec_argv or None,
             started_at=ctx.started_at,
             git_commit=ctx.git_commit,
             git_dirty=ctx.git_dirty,

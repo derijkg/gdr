@@ -1,4 +1,5 @@
 from __future__ import annotations
+
 import argparse
 import dataclasses
 import enum
@@ -7,6 +8,7 @@ import inspect
 import json
 import re
 import shlex
+import shutil
 import sys
 import time
 import types
@@ -16,7 +18,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
+
 from .config import (
+    ConfigError,
     UnknownConfigKeysError,
     dataclass_field_default,
     is_dataclass_type,
@@ -26,6 +30,10 @@ from .repro import git_metadata as _git_metadata
 
 
 class InvalidEnumChoiceError(ValueError):
+    pass
+
+
+class UnresolvedAnnotationError(TypeError):
     pass
 
 
@@ -61,6 +69,7 @@ class RunContext:
     resolved_kwargs: dict[str, Any]
     command_str: str
     started_at: str
+    exec_argv: list[str] = field(default_factory=list)
     git_commit: str | None = None
     git_dirty: bool | None = None
     duration_s: float | None = None
@@ -71,7 +80,6 @@ class RunContext:
 
 @runtime_checkable
 class CliHook(Protocol):
-
     def on_start(self, ctx: RunContext) -> None:
         ...
 
@@ -138,6 +146,24 @@ def _unwrap_annotated(annotation: Any) -> tuple[Any, str | None]:
     return (annotation, None)
 
 
+def _get_type_hints_safe(obj: Any) -> tuple[dict[str, Any], Exception | None]:
+    target = obj.func if isinstance(obj, functools.partial) else obj
+    try:
+        return (typing.get_type_hints(target, include_extras=True), None)
+    except Exception as exc:
+        return ({}, exc)
+
+
+def _ensure_resolved_annotation(annotation: Any, *, owner: str, hint_exc: Exception | None) -> Any:
+    if isinstance(annotation, str):
+        cause = f' ({type(hint_exc).__name__}: {hint_exc})' if hint_exc is not None else ''
+        raise UnresolvedAnnotationError(
+            f'Unresolved string annotation {annotation!r} on {owner}{cause}. '
+            'Define referenced types at module scope when using `from __future__ import annotations`.'
+        )
+    return annotation
+
+
 def _resolve_type(annotation: Any) -> _TypeSpec:
     if annotation is inspect.Parameter.empty:
         return _TypeSpec(converter=str)
@@ -160,6 +186,10 @@ def _resolve_type(annotation: Any) -> _TypeSpec:
         return _TypeSpec(converter=str)
     if origin in (list, tuple, set, Sequence, AbcSequence):
         if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+            if len(set(args)) > 1:
+                raise TypeError(
+                    f'Heterogeneous tuple annotation {annotation!r} is not supported; use tuple[T, ...] or list[T].'
+                )
             elem_type = args[0]
         else:
             elem_type = args[0] if args else str
@@ -175,10 +205,17 @@ def _resolve_type(annotation: Any) -> _TypeSpec:
     if annotation is dict or origin is dict:
         return _TypeSpec(converter=_json_dict)
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
-        names = tuple((e.name for e in annotation))
-        return _TypeSpec(converter=str, choices=names, post_converter=lambda v, cls=annotation: _parse_enum(cls, v))
+        names = tuple(e.name for e in annotation)
+        return _TypeSpec(
+            converter=str,
+            choices=names,
+            post_converter=lambda v, cls=annotation: _parse_enum(cls, v),
+        )
     if annotation is Path:
-        return _TypeSpec(converter=Path, post_converter=lambda v: Path(v) if isinstance(v, str) else v)
+        return _TypeSpec(
+            converter=Path,
+            post_converter=lambda v: Path(v) if isinstance(v, str) else v,
+        )
     if annotation is bool:
         return _TypeSpec(converter=_str_to_bool, is_bool=True)
     if annotation in (int, float, str):
@@ -246,16 +283,18 @@ def _add_leaf_argument(
     if debug:
         print(f"[debug-cli] Param '{dest}': annotation={annotation}, default={default_val!r}, is_list={spec.is_list}")
     if spec.is_bool or (has_default and isinstance(default_val, bool)):
-        default_bool = default_val if has_default else False
-        parser.add_argument(
-            f'--{cli_name}',
-            dest=dest,
-            action=argparse.BooleanOptionalAction,
-            default=default_bool,
-            help=desc,
-        )
+        bool_kwargs: dict[str, Any] = {
+            'dest': dest,
+            'action': argparse.BooleanOptionalAction,
+            'help': desc,
+        }
+        if has_default:
+            bool_kwargs['default'] = default_val
+        else:
+            bool_kwargs['required'] = True
+            bool_kwargs['default'] = argparse.SUPPRESS
+        parser.add_argument(f'--{cli_name}', **bool_kwargs)
         return spec
-
     kwargs: dict[str, Any] = {'type': spec.converter, 'default': default_val, 'help': desc}
     if spec.choices:
         kwargs['choices'] = spec.choices
@@ -287,30 +326,31 @@ def _bind_dataclass_fields(
     plan: _DataclassPlan,
     debug: bool,
 ) -> None:
-    try:
-        hints = typing.get_type_hints(dc_cls, include_extras=True)
-    except Exception:
-        hints = {}
-
+    hints, hint_exc = _get_type_hints_safe(dc_cls)
     for f in dataclasses.fields(dc_cls):
         if not f.init:
             continue
-        f_ann = hints.get(f.name, f.type)
+        f_ann = _ensure_resolved_annotation(
+            hints.get(f.name, f.type),
+            owner=f'{dc_cls.__name__}.{f.name}',
+            hint_exc=hint_exc,
+        )
         inner_ann, _ = _unwrap_annotated(f_ann)
         cur_path = (*path_prefix, f.name)
-        f_cli = f'{cli_prefix}.{f.name.replace("_", "-")}'
+        f_cli = f"{cli_prefix}.{f.name.replace('_', '-')}"
         f_dest = f'{dest_prefix}.{f.name}'
-
         if has_default_instance and default_instance is not None:
             has_f_def = True
             f_def_val = getattr(default_instance, f.name)
         else:
             has_f_def, f_def_val = dataclass_field_default(f)
-
         cfg_val = config_mapping.get(f.name) if isinstance(config_mapping, Mapping) else None
-
         if is_dataclass_type(inner_ann):
             plan.sub_plans[cur_path] = inner_ann
+            if cfg_val is not None and not isinstance(cfg_val, Mapping):
+                raise ConfigError(
+                    f'Invalid config value for {dest_prefix}.{f.name}: expected mapping/object, got {type(cfg_val).__name__}.'
+                )
             nested_cfg = cfg_val if isinstance(cfg_val, Mapping) else {}
             _bind_dataclass_fields(
                 inner_ann,
@@ -327,10 +367,9 @@ def _bind_dataclass_fields(
                 debug=debug,
             )
             continue
-
         has_override = isinstance(config_mapping, Mapping) and f.name in config_mapping
         final_has_def = has_f_def or has_override
-        final_def = cfg_val if has_override else (f_def_val if has_f_def else None)
+        final_def = cfg_val if has_override else f_def_val if has_f_def else None
         desc = f'{f.name} (type: {_format_type(f_ann)})'
         specs[f_dest] = _add_leaf_argument(
             parser,
@@ -346,15 +385,17 @@ def _bind_dataclass_fields(
 
 
 def _collect_valid_dc_tree(dc_cls: type[Any]) -> dict[str, Any]:
-    try:
-        hints = typing.get_type_hints(dc_cls, include_extras=True)
-    except Exception:
-        hints = {}
+    hints, hint_exc = _get_type_hints_safe(dc_cls)
     tree: dict[str, Any] = {}
     for f in dataclasses.fields(dc_cls):
         if not f.init:
             continue
-        inner_ann, _ = _unwrap_annotated(hints.get(f.name, f.type))
+        f_ann = _ensure_resolved_annotation(
+            hints.get(f.name, f.type),
+            owner=f'{dc_cls.__name__}.{f.name}',
+            hint_exc=hint_exc,
+        )
+        inner_ann, _ = _unwrap_annotated(f_ann)
         if is_dataclass_type(inner_ann):
             tree[f.name] = _collect_valid_dc_tree(inner_ann)
         else:
@@ -375,9 +416,13 @@ def _validate_config_against_schema(
         raise UnknownConfigKeysError(
             f'Unknown config key(s) in {source}: {unknown}. Valid keys: {sorted(valid_schema.keys())}'
         )
-    for (k, v) in config_defaults.items():
+    for k, v in config_defaults.items():
         sub_schema = valid_schema[k]
-        if isinstance(sub_schema, dict) and isinstance(v, Mapping):
+        if isinstance(sub_schema, dict):
+            if not isinstance(v, Mapping):
+                raise ConfigError(
+                    f'Invalid config value for {source}.{k}: expected mapping/object, got {type(v).__name__}.'
+                )
             _validate_config_against_schema(v, sub_schema, source=f'{source}.{k}')
 
 
@@ -386,7 +431,6 @@ def _resolve_config_for_target(
     dc_param_names: list[str],
     valid_schema: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Allows flat TOML/YAML files when a function takes a single dataclass config parameter."""
     if not raw_config:
         return {}
     if len(dc_param_names) == 1:
@@ -409,29 +453,29 @@ def _bind_signature_to_parser(
     debug: bool = False,
 ) -> tuple[dict[str, _TypeSpec], dict[str, _DataclassPlan], dict[str, type], dict[str, Any], list[str]]:
     sig = inspect.signature(target)
-    try:
-        type_hints = typing.get_type_hints(target, include_extras=True)
-    except Exception:
-        type_hints = {}
+    type_hints, hint_exc = _get_type_hints_safe(target)
     param_docs = _extract_param_docs(target)
     specs: dict[str, _TypeSpec] = {}
     dc_plans: dict[str, _DataclassPlan] = {}
     injected_params: dict[str, type] = {}
     valid_schema: dict[str, Any] = {}
     dc_param_names: list[str] = []
-
     raw_cfg = config_defaults or {}
     injected_map = injected or {}
-
+    target_label = getattr(target, '__qualname__', getattr(target, '__name__', 'callable'))
     params = list(sig.parameters.items())
     if skip_first_param and params:
         params = params[1:]
-
-    # First pass: determine dataclass param names & valid key schema so flat configs auto-wrap cleanly
-    for (name, param) in params:
+    resolved_annotations: dict[str, Any] = {}
+    for name, param in params:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        annotation = type_hints.get(name, param.annotation)
+        annotation = _ensure_resolved_annotation(
+            type_hints.get(name, param.annotation),
+            owner=f'{target_label}({name})',
+            hint_exc=hint_exc,
+        )
+        resolved_annotations[name] = annotation
         inj_type = _is_injected_type(annotation, injected_map)
         if inj_type is not None:
             injected_params[name] = inj_type
@@ -442,25 +486,26 @@ def _bind_signature_to_parser(
             valid_schema[name] = _collect_valid_dc_tree(inner_ann)
         else:
             valid_schema[name] = None
-
     resolved_cfg = _resolve_config_for_target(raw_cfg, dc_param_names, valid_schema)
-
-    for (name, param) in params:
+    for name, param in params:
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
         if name in injected_params:
             continue
-
-        annotation = type_hints.get(name, param.annotation)
+        annotation = resolved_annotations[name]
         inner_ann, _ = _unwrap_annotated(annotation)
         dest = f'{dest_prefix}{name}'
         cli_name = name.replace('_', '-')
-
         if is_dataclass_type(inner_ann):
             plan = _DataclassPlan(param_name=name, cls=inner_ann, leaf_paths={}, sub_plans={})
             has_dc_def = param.default is not inspect.Parameter.empty
             dc_def_inst = param.default if has_dc_def else None
-            nested_cfg = resolved_cfg.get(name) if isinstance(resolved_cfg.get(name), Mapping) else {}
+            cfg_entry = resolved_cfg.get(name)
+            if cfg_entry is not None and not isinstance(cfg_entry, Mapping):
+                raise ConfigError(
+                    f'Invalid config value for {name}: expected mapping/object, got {type(cfg_entry).__name__}.'
+                )
+            nested_cfg = cfg_entry if isinstance(cfg_entry, Mapping) else {}
             _bind_dataclass_fields(
                 inner_ann,
                 parser,
@@ -477,10 +522,15 @@ def _bind_signature_to_parser(
             )
             dc_plans[dest] = plan
             continue
-
         has_config_override = name in resolved_cfg
         has_default = param.default is not inspect.Parameter.empty or has_config_override
-        default_val = resolved_cfg[name] if has_config_override else (param.default if param.default is not inspect.Parameter.empty else None)
+        default_val = (
+            resolved_cfg[name]
+            if has_config_override
+            else param.default
+            if param.default is not inspect.Parameter.empty
+            else None
+        )
         desc = param_docs.get(name) or f'{name} (type: {_format_type(annotation)})'
         specs[dest] = _add_leaf_argument(
             parser,
@@ -494,18 +544,17 @@ def _bind_signature_to_parser(
             positional_name=name,
             debug=debug,
         )
-
     return (specs, dc_plans, injected_params, valid_schema, dc_param_names)
 
 
 def _apply_post_conversions(kwargs: dict[str, Any], specs: dict[str, _TypeSpec]) -> dict[str, Any]:
     converted: dict[str, Any] = {}
-    for (key, val) in kwargs.items():
+    for key, val in kwargs.items():
         spec = specs.get(key)
         if spec is None or val is None:
             converted[key] = val
             continue
-        if spec.is_list and isinstance(val, list):
+        if spec.is_list and isinstance(val, (list, tuple, set)):
             items = [spec.post_converter(x) if spec.post_converter else x for x in val]
             coll = spec.collection_type or list
             converted[key] = coll(items)
@@ -523,9 +572,9 @@ def _reconstruct_dataclasses(
     prefix_strip: str = '',
 ) -> dict[str, Any]:
     result = dict(kwargs)
-    for (plan_dest, plan) in dc_plans.items():
+    for plan_dest, plan in dc_plans.items():
         nested: dict[str, Any] = {}
-        for (leaf_dest, path) in plan.leaf_paths.items():
+        for leaf_dest, path in plan.leaf_paths.items():
             key = leaf_dest[len(prefix_strip):] if prefix_strip and leaf_dest.startswith(prefix_strip) else leaf_dest
             val = result.pop(key)
             cur = nested
@@ -535,7 +584,7 @@ def _reconstruct_dataclasses(
 
         def _build(cls: type[Any], data: dict[str, Any], cur_prefix: tuple[str, ...]) -> Any:
             built: dict[str, Any] = {}
-            for (k, v) in data.items():
+            for k, v in data.items():
                 sub_path = (*cur_prefix, k)
                 if sub_path in plan.sub_plans and isinstance(v, dict):
                     built[k] = _build(plan.sub_plans[sub_path], v, sub_path)
@@ -543,7 +592,11 @@ def _reconstruct_dataclasses(
                     built[k] = v
             return cls(**built)
 
-        out_key = plan_dest[len(prefix_strip):] if prefix_strip and plan_dest.startswith(prefix_strip) else plan_dest
+        out_key = (
+            plan_dest[len(prefix_strip):]
+            if prefix_strip and plan_dest.startswith(prefix_strip)
+            else plan_dest
+        )
         result[out_key] = _build(plan.cls, nested, ())
     return result
 
@@ -592,13 +645,28 @@ def _preparse_meta_flags(raw_args: list[str]) -> tuple[bool, bool, dict[str, Any
     meta.add_argument('--debug-cli', action='store_true')
     meta.add_argument('--dry-run-cli', action='store_true')
     meta.add_argument('--from-config-cli', type=Path, default=None)
-    (known, remaining) = meta.parse_known_args(raw_args)
+    known, remaining = meta.parse_known_args(raw_args)
     config_defaults: dict[str, Any] = {}
     config_source: str | None = None
     if known.from_config_cli is not None:
         config_source = str(known.from_config_cli)
         config_defaults = load_config_file(known.from_config_cli)
     return (known.debug_cli, known.dry_run_cli, config_defaults, config_source, remaining)
+
+
+def _build_exec_argv(prog: str | None, raw_args: list[str]) -> list[str]:
+    argv0 = sys.argv[0] if sys.argv else ''
+    if argv0:
+        argv0_path = Path(argv0)
+        if argv0_path.exists():
+            resolved = str(argv0_path.resolve())
+            if argv0_path.suffix.lower() == '.py':
+                return [sys.executable, resolved, *raw_args]
+            return [resolved, *raw_args]
+    if prog:
+        found = shutil.which(prog)
+        return [found or prog, *raw_args]
+    return [sys.executable, argv0 or 'cli', *raw_args]
 
 
 def auto_cli(
@@ -610,28 +678,54 @@ def auto_cli(
     injected: Mapping[type, Callable[[], Any]] | None = None,
 ) -> Any:
     raw_args = list(argv if argv is not None else sys.argv[1:])
-    (debug_flag, dry_run, config_defaults, config_source, parse_args_list) = _preparse_meta_flags(raw_args)
+    debug_flag, dry_run, config_defaults, config_source, parse_args_list = _preparse_meta_flags(raw_args)
     debug_mode = debug or debug_flag
     injected_map = dict(injected or {})
 
     parser = argparse.ArgumentParser(prog=prog, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument('--debug-cli', dest='__cli_debug__', action='store_true', help='Print diagnostic CLI metadata and full tracebacks')
-    parser.add_argument('--dry-run-cli', dest='__cli_dry_run__', action='store_true', help='Print resolved parameters as JSON without executing')
-    parser.add_argument('--from-config-cli', dest='__cli_from_config__', type=Path, default=None, help='Load parameter defaults from a TOML, JSON, YAML, or manifest.json file')
+    parser.add_argument(
+        '--debug-cli',
+        dest='__cli_debug__',
+        action='store_true',
+        help='Print diagnostic CLI metadata and full tracebacks',
+    )
+    parser.add_argument(
+        '--dry-run-cli',
+        dest='__cli_dry_run__',
+        action='store_true',
+        help='Print resolved parameters as JSON without executing',
+    )
+    parser.add_argument(
+        '--from-config-cli',
+        dest='__cli_from_config__',
+        type=Path,
+        default=None,
+        help='Load parameter defaults from a TOML, JSON, YAML, or manifest.json file',
+    )
 
     init_specs: dict[str, _TypeSpec] = {}
     init_dc_plans: dict[str, _DataclassPlan] = {}
+    init_injected: dict[str, type] = {}
     init_schema: dict[str, Any] = {}
+    init_dc_names: list[str] = []
     init_prefix = '__cli_init__'
 
-    def _add_subcommand(subparsers: Any, name: str, fn: Callable[..., Any], *, skip_first: bool = False, kind: str = 'direct', owner_cls: type | None = None) -> None:
+    def _add_subcommand(
+        subparsers: Any,
+        name: str,
+        fn: Callable[..., Any],
+        *,
+        skip_first: bool = False,
+        kind: str = 'direct',
+        owner_cls: type | None = None,
+    ) -> None:
         sub = subparsers.add_parser(
             name.replace('_', '-'),
             description=_safe_doc(fn, first_line_only=False),
             help=_safe_doc(fn, first_line_only=True),
             formatter_class=argparse.ArgumentDefaultsHelpFormatter,
         )
-        (sub_specs, sub_dc_plans, sub_inj, sub_schema, sub_dc_names) = _bind_signature_to_parser(
+        sub_specs, sub_dc_plans, sub_inj, sub_schema, sub_dc_names = _bind_signature_to_parser(
             fn,
             sub,
             skip_first_param=skip_first,
@@ -655,7 +749,7 @@ def auto_cli(
         fn_doc = _safe_doc(targets, first_line_only=False)
         if fn_doc:
             parser.description = fn_doc
-        (specs, dc_plans, inj_params, schema, dc_names) = _bind_signature_to_parser(
+        specs, dc_plans, inj_params, schema, dc_names = _bind_signature_to_parser(
             targets,
             parser,
             config_defaults=config_defaults,
@@ -679,7 +773,7 @@ def auto_cli(
         if not entries:
             raise ValueError(f"Class '{targets.__name__}' has no public methods to expose.")
         if targets.__init__ is not object.__init__:
-            (init_specs, init_dc_plans, _, init_schema, _) = _bind_signature_to_parser(
+            init_specs, init_dc_plans, init_injected, init_schema, init_dc_names = _bind_signature_to_parser(
                 targets.__init__,
                 parser,
                 skip_first_param=True,
@@ -689,10 +783,17 @@ def auto_cli(
                 debug=debug_mode,
             )
         subparsers = parser.add_subparsers(dest='__cli_command__', required=True)
-        for (name, fn, kind) in entries:
-            _add_subcommand(subparsers, name, fn, skip_first=kind == 'instance', kind=kind, owner_cls=targets)
+        for name, fn, kind in entries:
+            _add_subcommand(
+                subparsers,
+                name,
+                fn,
+                skip_first=kind == 'instance',
+                kind=kind,
+                owner_cls=targets,
+            )
     elif isinstance(targets, (list, tuple)):
-        if not targets or not all((_is_single_callable(fn) for fn in targets)):
+        if not targets or not all(_is_single_callable(fn) for fn in targets):
             raise TypeError('Sequence passed to auto_cli must be a non-empty list/tuple of callables.')
         subparsers = parser.add_subparsers(dest='__cli_command__', required=True)
         for fn in targets:
@@ -702,13 +803,13 @@ def auto_cli(
         entries = _extract_instance_entries(targets)
         if entries:
             subparsers = parser.add_subparsers(dest='__cli_command__', required=True)
-            for (name, fn) in entries:
+            for name, fn in entries:
                 _add_subcommand(subparsers, name, fn)
         elif callable(targets):
             fn_doc = _safe_doc(targets, first_line_only=False)
             if fn_doc:
                 parser.description = fn_doc
-            (specs, dc_plans, inj_params, schema, dc_names) = _bind_signature_to_parser(
+            specs, dc_plans, inj_params, schema, dc_names = _bind_signature_to_parser(
                 targets,
                 parser,
                 config_defaults=config_defaults,
@@ -749,30 +850,35 @@ def auto_cli(
 
     if config_defaults and config_source is not None:
         combined_schema = {**init_schema, **method_schema}
-        resolved_for_check = _resolve_config_for_target(config_defaults, dc_names, combined_schema)
+        combined_dc_names = list(dict.fromkeys([*init_dc_names, *dc_names]))
+        resolved_for_check = _resolve_config_for_target(config_defaults, combined_dc_names, combined_schema)
         _validate_config_against_schema(resolved_for_check, combined_schema, source=config_source)
 
-    raw_init_kwargs = {k[len(init_prefix):]: raw_ns.pop(k) for k in list(raw_ns.keys()) if k.startswith(init_prefix)}
-    init_kwargs = _apply_post_conversions({f'{init_prefix}{k}': v for (k, v) in raw_init_kwargs.items()}, init_specs)
-    init_kwargs = {k[len(init_prefix):]: v for (k, v) in init_kwargs.items()}
+    raw_init_kwargs = {
+        k[len(init_prefix):]: raw_ns.pop(k)
+        for k in list(raw_ns.keys())
+        if k.startswith(init_prefix)
+    }
+    init_kwargs = _apply_post_conversions(
+        {f'{init_prefix}{k}': v for k, v in raw_init_kwargs.items()},
+        init_specs,
+    )
+    init_kwargs = {k[len(init_prefix):]: v for k, v in init_kwargs.items()}
     init_kwargs = _reconstruct_dataclasses(init_kwargs, init_dc_plans, prefix_strip=init_prefix)
 
     method_kwargs = _apply_post_conversions(raw_ns, specs)
     method_kwargs = _reconstruct_dataclasses(method_kwargs, dc_plans)
     resolved_all = {**init_kwargs, **method_kwargs} if init_kwargs else method_kwargs
 
-    (git_sha, git_dirty) = _git_metadata()
-    script_ref = prog or (
-        str(Path(sys.argv[0]).resolve())
-        if sys.argv and Path(sys.argv[0]).exists()
-        else (sys.argv[0] if sys.argv else 'cli')
-    )
+    git_sha, git_dirty = _git_metadata()
+    exec_argv = _build_exec_argv(prog, raw_args)
     ctx = RunContext(
         target_name=target_name,
         argv=raw_args,
         resolved_kwargs=resolved_all,
-        command_str=shlex.join([sys.executable, script_ref, *raw_args]),
+        command_str=shlex.join(exec_argv),
         started_at=datetime.now(timezone.utc).isoformat(),
+        exec_argv=exec_argv,
         git_commit=git_sha,
         git_dirty=git_dirty,
     )
@@ -783,31 +889,56 @@ def auto_cli(
         print(f"[debug-cli] Invoking '{target_name}' ({call_kind}) with: {resolved_all}")
 
     t0 = time.perf_counter()
-    for hook in hooks:
-        hook.on_start(ctx)
+    started_hooks: list[CliHook] = []
+
+    def _finish_error_hooks(exc_obj: Exception) -> None:
+        for hook in reversed(started_hooks):
+            try:
+                hook.on_error(ctx, exc_obj)
+            except Exception as hook_exc:
+                print(f'Warning: CliHook.on_error failed: {hook_exc}', file=sys.stderr)
+
     try:
+        for hook in hooks:
+            hook.on_start(ctx)
+            started_hooks.append(hook)
+
         call_kwargs = dict(method_kwargs)
-        for (p_name, p_type) in injected_params.items():
+        for p_name, p_type in injected_params.items():
             call_kwargs[p_name] = injected_map[p_type]()
 
         if call_kind == 'instance' and owner_cls is not None:
-            instance = owner_cls(**init_kwargs)
+            init_call_kwargs = dict(init_kwargs)
+            for p_name, p_type in init_injected.items():
+                init_call_kwargs[p_name] = injected_map[p_type]()
+            instance = owner_cls(**init_call_kwargs)
             result = getattr(instance, target_name)(**call_kwargs)
         else:
             result = target_func(**call_kwargs)
+
         ctx.duration_s = round(time.perf_counter() - t0, 4)
         ctx.status = 'success'
-        for hook in hooks:
+        for hook in started_hooks:
             hook.on_success(ctx, result)
         return result
     except Exception as exc:
         ctx.duration_s = round(time.perf_counter() - t0, 4)
         ctx.status = 'error'
         ctx.error = f'{type(exc).__name__}: {exc}'
-        for hook in hooks:
-            hook.on_error(ctx, exc)
+        _finish_error_hooks(exc)
         if debug_mode:
             print(f"[debug-cli] Execution error in '{target_name}':", file=sys.stderr)
             raise
         print(f'Error: {exc}', file=sys.stderr)
         sys.exit(1)
+    except BaseException as base_exc:
+        ctx.duration_s = round(time.perf_counter() - t0, 4)
+        if isinstance(base_exc, SystemExit) and base_exc.code in (None, 0):
+            ctx.status = 'success'
+            for hook in started_hooks:
+                hook.on_success(ctx, None)
+            raise
+        ctx.status = 'error'
+        ctx.error = f'{type(base_exc).__name__}: {base_exc}'
+        _finish_error_hooks(RuntimeError(ctx.error))
+        raise

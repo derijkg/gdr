@@ -1,7 +1,14 @@
 from __future__ import annotations
 
-from .cli import InvalidEnumChoiceError, RunContext, auto_cli
-from .config import ConfigError, UnknownConfigKeysError, UnsupportedConfigFormatError, load_config_file
+from .cli import InvalidEnumChoiceError, RunContext, UnresolvedAnnotationError, auto_cli
+from .config import (
+    ConfigError,
+    InvalidConfigValueError,
+    UnknownConfigKeysError,
+    UnsupportedConfigFormatError,
+    coerce_dataclass,
+    load_config_file,
+)
 from .logger import get_logger
 from .paths import (
     find_project_root,
@@ -26,6 +33,7 @@ from .workflow import (
 
 __all__ = [
     'ConfigError',
+    'InvalidConfigValueError',
     'InvalidEnumChoiceError',
     'NoActiveRunError',
     'RunContext',
@@ -33,9 +41,11 @@ __all__ = [
     'RunSession',
     'SessionHook',
     'UnknownConfigKeysError',
+    'UnresolvedAnnotationError',
     'UnsupportedConfigFormatError',
     'active_session',
     'auto_cli',
+    'coerce_dataclass',
     'collect_environment',
     'current_run',
     'find_project_root',

@@ -7,13 +7,16 @@ name = "gdr"
 version = "0.1.0"
 description = "Lightweight workspace, CLI, config, pathing, and run provenance toolkit."
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["pyyaml>=6.0"]
 
 [project.optional-dependencies]
-yaml = ["pyyaml>=6.0"]
+tabular = ["pyarrow>=15"]
+all = ["gdr[tabular]"]
 
 [project.scripts]
 gdr = "gdr.main:main"
+gdr-audit = "gdr.tools.auditkit.cli:main"
+gdr-table = "gdr.tools.tabular:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

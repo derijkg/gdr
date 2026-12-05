@@ -1,4 +1,4 @@
-/examples/
+
 
 # Python bytecode
 __pycache__/
@@ -19,7 +19,8 @@ env/
 
 # Local demo/test run outputs
 outputs/
-
+/examples/
+trash/
 # Test & linter caches
 .pytest_cache/
 .ruff_cache/
