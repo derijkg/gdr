@@ -17,6 +17,7 @@ all = ["gdr[tabular]"]
 gdr = "gdr.main:main"
 gdr-audit = "gdr.tools.auditkit.cli:main"
 gdr-table = "gdr.tools.tabular:main"
+gdr-export = "gdr.tools.export:cli"
 
 [tool.setuptools.packages.find]
 where = ["src"]
