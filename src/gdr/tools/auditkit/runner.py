@@ -36,10 +36,40 @@ def load_records_from_path(data_path: Path, *, limit: int | None = None) -> Iter
                     if line.strip():
                         yield json.loads(line)
         elif suffix == '.json':
-            payload = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(payload, list):
-                raise ValueError('JSON root must be a list of objects.')
-            yield from payload
+            with path.open('r', encoding='utf-8') as fh:
+                first_non_empty = ''
+                for line in fh:
+                    if line.strip():
+                        first_non_empty = line.strip()
+                        break
+                if not first_non_empty:
+                    return
+                if first_non_empty.startswith('['):
+                    payload = json.loads(path.read_text(encoding='utf-8'))
+                    if not isinstance(payload, list):
+                        raise ValueError('JSON root must be a list of objects.')
+                    yield from payload
+                    return
+                try:
+                    first_obj = json.loads(first_non_empty)
+                except json.JSONDecodeError:
+                    payload = json.loads(path.read_text(encoding='utf-8'))
+                    if isinstance(payload, list):
+                        yield from payload
+                        return
+                    if isinstance(payload, dict):
+                        yield payload
+                        return
+                    raise ValueError('JSON root must be a list of objects or JSONL.')
+                if isinstance(first_obj, dict):
+                    yield first_obj
+                    for line in fh:
+                        if line.strip():
+                            yield json.loads(line)
+                elif isinstance(first_obj, list):
+                    yield from first_obj
+                else:
+                    raise ValueError('JSON root must be a list of objects or JSONL.')
         elif suffix in ('.parquet', '.pq'):
             try:
                 import pyarrow.parquet as pq
